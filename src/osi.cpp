@@ -1511,6 +1511,61 @@ void learn_aliases() {
          strings + guids + numbers, guids, strings, numbers, unclear);
 }
 
+// The engine's own type table, found where COsiArgumentDesc::GetAnyString
+// reads it: a global loaded rip-relative (mov reg, [rip+disp32]) holds an
+// array of {u16, u16 alias} entries, its begin and end at [reg+disp32] and
+// the 8 bytes after. An enum is an entry aliased to Integer (or to nothing);
+// read as a string, GetAnyString asserts, fatally (EQUIPMENTSLOT, 40).
+// For when no story header was written, which is the usual case on a fresh
+// install. Trusted only if CHARACTER (6) resolves to a GUID string.
+void read_engine_type_table() {
+    const std::uintptr_t fn = osiris_symbol("_ZNK16COsiArgumentDesc12GetAnyStringEv");
+    unsigned char code[0x40];
+    if (fn == 0 || !safe_read(reinterpret_cast<const void*>(fn), code, sizeof(code))) return;
+
+    std::uintptr_t holder = 0;
+    std::int32_t beginAt = -1;
+    for (std::size_t i = 0; i + 7 <= sizeof(code) && beginAt < 0; ++i) {
+        const bool rexW = (code[i] & 0xF8) == 0x48;
+        if (!rexW || code[i + 1] != 0x8B) continue;
+        std::int32_t disp = 0;
+        std::memcpy(&disp, code + i + 3, sizeof(disp));
+        if (holder == 0 && (code[i + 2] & 0xC7) == 0x05) {
+            holder = fn + i + 7 + disp;
+        } else if (holder != 0 && (code[i + 2] & 0xC0) == 0x80 && (code[i + 2] & 0x07) != 0x04) {
+            beginAt = disp;
+        }
+    }
+
+    std::uintptr_t object = 0;
+    std::uintptr_t begin = 0;
+    std::uintptr_t end = 0;
+    if (beginAt < 0 || !peek(holder, &object) || !peek(object + beginAt, &begin)
+        || !peek(object + beginAt + 8, &end) || end <= begin || (end - begin) % 4 != 0) {
+        logf("osiris: engine type table not found");
+        return;
+    }
+    const std::size_t count = std::min<std::size_t>((end - begin) / 4, kTypeCount);
+    std::uint16_t character = 0;
+    if (count <= 6 || !peek(begin + 6 * 4 + 2, &character) || character != kTypeGuidString) {
+        logf("osiris: engine type table at %#lx fails its check (CHARACTER -> %u)",
+             (unsigned long)begin, character);
+        return;
+    }
+
+    std::size_t aliases = 0;
+    std::size_t enums = 0;
+    for (std::size_t id = 6; id < count; ++id) {
+        std::uint16_t alias = 0;
+        if (!peek(begin + id * 4 + 2, &alias)) continue;
+        const bool isEnum = alias == 0 || alias == id;
+        g_alias[id] = isEnum ? (std::uint16_t)kInteger : alias;
+        ++(isEnum || alias < kString ? enums : aliases);
+    }
+    g_alias_ready = true;
+    logf("osiris: %zu type aliases and %zu enum types from the engine's table", aliases, enums);
+}
+
 // The story's own type declarations, from the header Osiris writes while it
 // loads: alias_type {NAME, id, base} and enum_type {NAME, id, ...}, an enum
 // being an integer. Covers the types no fact stores, which learning misses.
@@ -1520,7 +1575,10 @@ void read_story_header_types() {
     const std::string path = std::string(home)
         + "/.local/share/Larian Studios/Baldur's Gate 3/Temp/Story/story_header.div";
     std::FILE* f = std::fopen(path.c_str(), "r");
-    if (f == nullptr) return;
+    if (f == nullptr) {
+        read_engine_type_table();
+        return;
+    }
 
     std::size_t aliases = 0;
     std::size_t enums = 0;
