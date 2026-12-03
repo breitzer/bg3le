@@ -1511,16 +1511,111 @@ void learn_aliases() {
          strings + guids + numbers, guids, strings, numbers, unclear);
 }
 
+// The {u16 id, u16 alias} vector GetAnyString resolves through, found from its
+// code. For when there is no story header; alias 0 means "not a string".
+void read_engine_type_table() {
+    const std::uintptr_t fn = osiris_symbol("_ZNK16COsiArgumentDesc12GetAnyStringEv");
+    unsigned char code[0x40];
+    if (fn == 0 || !safe_read(reinterpret_cast<const void*>(fn), code, sizeof(code))) {
+        logf("osiris: engine type table not found (GetAnyString unreadable)");
+        return;
+    }
+
+    // mov reg,[rip+disp32], then mov r64,[reg+disp32] for begin; a mov reg,[reg]
+    // between them is a GOT slot.
+    std::uintptr_t holder = 0;
+    int reg = -1;
+    bool viaGot = false;
+    bool found = false;
+    std::int32_t beginAt = 0;
+    for (std::size_t i = 0; i + 3 <= sizeof(code) && !found; ++i) {
+        if ((code[i] & 0xF8) != 0x48 || code[i + 1] != 0x8B) continue;
+        const unsigned rex = code[i];
+        const unsigned modrm = code[i + 2];
+        const unsigned mod = modrm >> 6;
+        const unsigned rm = modrm & 7;
+        const int dst = (int)(((rex >> 2) & 1) << 3 | ((modrm >> 3) & 7));
+        const int base = (int)((rex & 1) << 3 | rm);
+        const bool hasDisp = i + 7 <= sizeof(code);
+        std::int32_t disp = 0;
+        if (hasDisp) std::memcpy(&disp, code + i + 3, sizeof(disp));
+        if (holder == 0) {
+            if (mod == 0 && rm == 5 && hasDisp) {
+                holder = fn + i + 7 + disp;
+                reg = dst;
+            }
+        } else if (base == reg && rm != 4) {
+            if (mod == 0 && rm != 5 && dst == reg) {
+                viaGot = true;
+            } else if (mod == 2 && hasDisp) {
+                beginAt = disp;
+                found = true;
+            }
+        }
+    }
+
+    std::uintptr_t object = 0;
+    std::uintptr_t begin = 0;
+    std::uintptr_t end = 0;
+    if (!found || (viaGot && !peek(holder, &holder)) || !peek(holder, &object)
+        || !peek(object + beginAt, &begin) || !peek(object + beginAt + 8, &end) || end <= begin
+        || (end - begin) % 4 != 0) {
+        logf("osiris: engine type table not found");
+        return;
+    }
+    const std::size_t count = std::min<std::size_t>((end - begin) / 4, kTypeCount);
+    if (count <= 6) {
+        logf("osiris: engine type table at %#lx has only %zu entries", (unsigned long)begin, count);
+        return;
+    }
+
+    std::array<std::uint16_t, kTypeCount> alias{};
+    for (std::size_t id = 6; id < count; ++id) {
+        if (!peek(begin + id * 4 + 2, &alias[id])) {
+            logf("osiris: engine type table at %#lx unreadable at %zu", (unsigned long)begin, id);
+            return;
+        }
+    }
+    // Walked as GetAnyString walks it: CHARACTER must be a GUID string, and
+    // every chain must end in range without a cycle.
+    bool ok = alias[6] == kTypeGuidString;
+    for (std::size_t id = 6; ok && id < count; ++id) {
+        std::uint16_t type = (std::uint16_t)id;
+        int step = 0;
+        while (ok && type >= 6 && type != kTypeUndefined && alias[type] != 0) {
+            type = alias[type];
+            ok = ++step < 16 && (type < count || type == kTypeUndefined);
+        }
+    }
+    if (!ok) {
+        logf("osiris: engine type table at %#lx fails its check (CHARACTER -> %u)",
+             (unsigned long)begin, alias[6]);
+        return;
+    }
+
+    std::size_t aliases = 0;
+    std::size_t enums = 0;
+    for (std::size_t id = 6; id < count; ++id) {
+        const bool isEnum = alias[id] == 0 || alias[id] == kInteger;
+        g_alias[id] = isEnum ? (std::uint16_t)kInteger : alias[id];
+        ++(isEnum ? enums : aliases);
+    }
+    g_alias_ready = true;
+    logf("osiris: %zu type aliases and %zu enum types from the engine's table", aliases, enums);
+}
+
 // The story's own type declarations, from the header Osiris writes while it
 // loads: alias_type {NAME, id, base} and enum_type {NAME, id, ...}, an enum
 // being an integer. Covers the types no fact stores, which learning misses.
 void read_story_header_types() {
     char const* home = std::getenv("HOME");
-    if (home == nullptr) return;
-    const std::string path = std::string(home)
+    const std::string path = std::string(home != nullptr ? home : "")
         + "/.local/share/Larian Studios/Baldur's Gate 3/Temp/Story/story_header.div";
-    std::FILE* f = std::fopen(path.c_str(), "r");
-    if (f == nullptr) return;
+    std::FILE* f = home != nullptr ? std::fopen(path.c_str(), "r") : nullptr;
+    if (f == nullptr) {
+        read_engine_type_table();
+        return;
+    }
 
     std::size_t aliases = 0;
     std::size_t enums = 0;
@@ -1544,7 +1639,11 @@ void read_story_header_types() {
         }
     }
     std::fclose(f);
-    if (aliases + enums == 0) return;
+    if (aliases + enums == 0) {
+        logf("osiris: story header declares no types");
+        read_engine_type_table();
+        return;
+    }
     g_alias_ready = true;
     logf("osiris: %zu type aliases and %zu enum types from the story header", aliases, enums);
 }
@@ -1994,8 +2093,8 @@ std::size_t load_out_param_counts(std::vector<Function>* functions,
     std::size_t fromStore = 0;
     if (load_cached_signatures(story, functions, &fromStore)) {
         if (cached != nullptr) *cached = true;
-        // The cache carries the aliases too; only fall back to searching
-        // for the engine's table if it did not.
+        // The cache carries the aliases too; the story header or the
+        // engine's table, read after it, take precedence.
         learn_aliases();
         read_story_header_types();
         return fromStore;
