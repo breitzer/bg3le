@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.4.8 (2026-12-18)
+
+- Equipping or unequipping an item no longer aborts the game when UAWarCaster is installed (#13, #14, thanks to
+  clcment446). bg3le learned Osiris' enum types only from `story_header.div`, which the game doesn't write on every
+  install. An enum output such as `GetEquipmentSlotForItem`'s was then read as a string, and the engine's assert
+  aborted. bg3le now reads the type table from the engine when the file is missing or declares no types.
+- Mods can no longer reach the unsandboxed `io.open`, `os.getenv`, `load` or `debug.sethook` (#15, thanks to
+  AntiCZ). `Ext._Internal` isn't visible to mods anymore. A mod's `load` runs in its own globals, and its `debug`
+  is `traceback` plus a `getinfo` that hands out no functions. The console keeps full access. A mod that reads
+  `getmetatable(env).__index`, as MCM does, still gets a table, as under upstream's loader.
+- The Lua debugger on 127.0.0.1:9998 answers only clients that send its token (#16, thanks to AntiCZ). bg3le
+  writes a random token to `~/.local/share/bg3le/debug-token-<port>` (mode 0600) at start-up, and the bundled
+  bg3lua sends it. Other local programs can no longer run Lua in the game. `BG3LE_DEBUG=0` still turns the debugger off.
+- The installer no longer moves Steam to another folder. To stop Steam it ran `steam.sh -shutdown` from the first
+  Steam folder it found, and that script repoints `~/.steam/root` to its own folder. On a machine with a stale
+  `~/.local/share/Steam`, Steam then started from the stale copy. It now uses only the Steam that `~/.steam/root`
+  already points at (thanks to Azarilh).
+- `tools/fetch-externals.sh` downloads the Noesis SDK over HTTPS and checks its SHA-256, and clones every
+  dependency at a fixed commit (#17, thanks to AntiCZ).
+
 ## v0.4.7 (2026-11-24)
 
 - Transmog Enhanced works. bg3le let a mod write the properties upstream marks read-only, so its copy of a worn item
