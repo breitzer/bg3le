@@ -76,8 +76,16 @@ else
     if ! command -v bsdtar >/dev/null && ! command -v unzip >/dev/null; then
         echo "Needs bsdtar or unzip to unpack the Noesis SDK" >&2; exit 1
     fi
-    curl -fL http://bg3se-updates.norbyte.dev/Stuff/NoesisGUI-NativeSDK-win-3.1.7-Indie.zip \
+    curl -fL --proto '=https' --tlsv1.2 \
+         https://bg3se-updates.norbyte.dev/Stuff/NoesisGUI-NativeSDK-win-3.1.7-Indie.zip \
          -o noesis.zip
+    # The archive's hash as first fetched; a different one is never unpacked.
+    if ! echo "0a23696db368dd8e9fe9ccacc628d4b168c76060ba503cf4e0ec1c0de9528c2a  noesis.zip" \
+            | sha256sum -c --quiet -; then
+        rm -f noesis.zip
+        echo "noesis.zip does not match its pinned SHA-256; not unpacked" >&2
+        exit 1
+    fi
     mkdir -p Noesis
     if command -v bsdtar >/dev/null; then bsdtar -xf noesis.zip -C Noesis
     else unzip -q noesis.zip -d Noesis; fi
@@ -88,11 +96,11 @@ echo "== header-only / portable sources =="
 clone glm       https://github.com/g-truc/glm 1.0.3
 # The fork's 2026-11-07 merge of upstream 1.93 drops APIs the vendored IMGUI code uses.
 clone_at imgui  https://github.com/Norbyte/imgui f0e177b80ed7525cf60fdbd552cebb7c58f8320f
-clone lua       https://github.com/Norbyte/lua-dos
-clone rapidjson https://github.com/tencent/rapidjson
-clone tinycrypt https://github.com/intel/tinycrypt
+clone_at lua       https://github.com/Norbyte/lua-dos 4fff4e19954f927a0478055306dadaf71bba02b2
+clone_at rapidjson https://github.com/tencent/rapidjson 24b5e7a8b27f42fa16b96fc70aade9106cf7102f
+clone_at tinycrypt https://github.com/intel/tinycrypt cf24c907a61c01bc2c4e1ee0ae24457c27a840a2
 clone Vulkan    https://github.com/KhronosGroup/Vulkan-Headers vulkan-sdk-1.4.357
-clone optick    https://github.com/Norbyte/optick
+clone_at optick https://github.com/Norbyte/optick a84a9ac6b23a4cf4ab21ac3d98e05aa475dab34c
 
 clone abseil https://github.com/abseil/abseil-cpp 20260817.0
 if [ ! -d protobuf ]; then
