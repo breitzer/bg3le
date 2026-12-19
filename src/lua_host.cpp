@@ -16699,22 +16699,26 @@ function Logger:CreateLogModule(moduleUuid)
   return log
 end
 
--- Reads through to base, except that pinned keys always give their own value
--- (deleting the copy a mod holds does not uncover the real one) and blocked
--- keys give nil.
-local function guarded_index(base, pinned, blocked)
-  return function(_, k)
-    local v = pinned[k]
-    if v ~= nil then return v end
-    if blocked ~= nil and blocked[k] then return nil end
-    return base[k]
-  end
+-- A table for a mod's __index: it reads through to base, except that pinned
+-- keys always give their own value (deleting the copy a mod holds does not
+-- uncover the real one) and blocked keys give nil. A table, not a function,
+-- because mods index getmetatable(x).__index as upstream's tables (MCM does).
+local function guarded_view(base, pinned, blocked)
+  return setmetatable({}, {
+    __index = function(_, k)
+      local v = pinned[k]
+      if v ~= nil then return v end
+      if blocked ~= nil and blocked[k] then return nil end
+      return base[k]
+    end,
+    __metatable = false,
+  })
 end
 
 -- A mod's own Ext: the real one behind it, its own Log, Utils and Require,
 -- and closed to writes once built, as upstream's is. Ext._Internal is not
--- reachable from it, and its loaders default to the mod's own globals
--- (get_env), not the real ones.
+-- reachable from it, nor through its metatable, and its loaders default to
+-- the mod's own globals (get_env), not the real ones.
 local function create_mod_ext(moduleUuid, require_fn, get_env)
   local log = Logger:CreateLogModule(moduleUuid)
   local own_utils = {
@@ -16728,22 +16732,18 @@ local function create_mod_ext(moduleUuid, require_fn, get_env)
       return Ext.Utils.Include(modGuid, fileName, globals or get_env())
     end,
   }
-  local utils = setmetatable({}, {
-    __index = guarded_index(Ext.Utils, own_utils),
-    __metatable = false,
-  })
+  local utils = setmetatable({}, {__index = guarded_view(Ext.Utils, own_utils)})
   for k, v in pairs(own_utils) do rawset(utils, k, v) end
   -- ClientUtils and ServerUtils mirror the real Utils, so they get this one.
   local own = {Log = log, Utils = utils, ClientUtils = utils, ServerUtils = utils,
                Net = Ext.Net, Require = require_fn}
   local ext = setmetatable({}, {
-    __index = guarded_index(Ext, own, {_Internal = true}),
+    __index = guarded_view(Ext, own, {_Internal = true}),
     __newindex = function(_, k)
       Ext.Log.PrintError("Couldn't set Ext." .. tostring(k)
         .. ": Please avoid extending the Ext table - it is dangerous and may "
         .. "break compatibility!")
     end,
-    __metatable = false,
   })
   for k, v in pairs(own) do rawset(ext, k, v) end
   return ext
@@ -16896,7 +16896,7 @@ local function load_mod_from(name, uuid, read, report, boot)
   for k, v in pairs(fields) do pinned[k] = v end
   local function globals_meta()
     pinned._G = env
-    return { __index = guarded_index(_G, pinned) }
+    return { __index = guarded_view(_G, pinned) }
   end
   if env == nil then
     env = { ModuleUUID = uuid }
