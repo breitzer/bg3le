@@ -199,15 +199,14 @@ def steam_running():
         return False
 
 
-def stop_steam(roots):
+def stop_steam():
     """Asks Steam to exit the way `steam -shutdown` does; True once it has."""
+    # Only the running install's steam.sh: any other one repoints ~/.steam at itself.
     cmd = None
-    for root in roots:
-        script = os.path.join(root, "steam.sh")
-        if os.access(script, os.X_OK):
-            cmd = [script, "-shutdown"]
-            break
-    if cmd is None and shutil.which("steam"):
+    script = os.path.join(os.path.realpath(os.path.expanduser("~/.steam/root")), "steam.sh")
+    if os.access(script, os.X_OK):
+        cmd = [script, "-shutdown"]
+    elif shutil.which("steam"):
         cmd = ["steam", "-shutdown"]
     if cmd is None:
         return False
@@ -221,7 +220,7 @@ def stop_steam(roots):
     return False
 
 
-def ensure_steam_stopped(roots):
+def ensure_steam_stopped():
     """False when Steam stays running; True if it was stopped here."""
     print("Steam is running. It has to be closed first: it rewrites its config "
           "when it exits, which would undo the change.")
@@ -234,7 +233,7 @@ def ensure_steam_stopped(roots):
     if answer not in ("y", "yes"):
         sys.exit("install: nothing changed. Exit Steam, then run this again.")
     print("Stopping Steam...")
-    if not stop_steam(roots):
+    if not stop_steam():
         sys.exit("install: Steam did not exit. Close it (Steam > Exit), then run "
                  "this again.")
     return True
@@ -329,7 +328,7 @@ def main():
     stopped = False
     if (not args.dry_run and configs_need_edit(configs, transform)
             and steam_running()):
-        stopped = ensure_steam_stopped(roots)
+        stopped = ensure_steam_stopped()
     restart = "\nSteam was stopped; start it again." if stopped else ""
 
     if args.uninstall:
