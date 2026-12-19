@@ -101,7 +101,7 @@ Ext = {_Internal = {}, Types = {}}
 function Ext._Internal.NewObjectProxy(meta) return setmetatable({}, meta) end
 function Ext._Internal.IsVector() return false end
 function Ext._Internal.EntityProxyHandle() return nil end
-Ext._Internal.RawGetMetatable = debug.getmetatable  -- as the prelude sets it
+RawStd = {GetMetatable = debug.getmetatable, Load = load}  -- the prelude's local of that name
 function Ext._Internal.IsHashSet() return false end  -- nothing here is a set
 -- The C one reads the table's layout: no hash keys and no holes. From Lua, keys
 -- 1..n and nothing else.

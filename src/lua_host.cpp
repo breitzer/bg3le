@@ -9316,13 +9316,15 @@ void build_state(bool client) {
     lua_setglobal(g_lua, "Ext");
 
     static const char kPrelude[] = R"LUA(
--- Upstream's sandbox takes these from mods; bg3le's own code keeps them.
-Ext._Internal.RawLoad = load
-Ext._Internal.SetHook = debug.sethook
-Ext._Internal.OpenFile = io.open
-Ext._Internal.Getenv = os.getenv
--- The real metatable: getmetatable names bg3le's objects, as upstream's does.
-Ext._Internal.RawGetMetatable = debug.getmetatable
+-- Upstream's sandbox takes these from mods; bg3le's own code keeps them in a
+-- local no table holds, so mods never reach them. GetMetatable is the real
+-- one: getmetatable names bg3le's objects, as upstream's does.
+local RawStd = {
+  Load = load, SetHook = debug.sethook, OpenFile = io.open,
+  Getenv = os.getenv, GetMetatable = debug.getmetatable,
+}
+-- For chunks outside the prelude: a yes or no, never the metatable itself.
+Ext._Internal.HasMetatable = function(v, meta) return RawStd.GetMetatable(v) == meta end
 
 -- Upstream's EnumValue (Lua/Shared/Proxies/LuaEnumValue.inl): Label, Value
 -- and EnumName, the label as its string, equal to and ordered against its
@@ -9355,7 +9357,7 @@ do
     if t == "number" then return other end
     if t == "string" then return labels_of(name)[other] end
     if t == "userdata" then
-      local meta = Ext._Internal.RawGetMetatable(other)
+      local meta = RawStd.GetMetatable(other)
       if type(meta) == "table" and meta.__bg3leEnumName == name then
         return meta.__bg3leEnumValue
       end
@@ -9364,9 +9366,9 @@ do
   end
 
   local function operands(a, b)
-    local meta = Ext._Internal.RawGetMetatable(a)
+    local meta = RawStd.GetMetatable(a)
     if type(meta) ~= "table" or meta.__bg3leEnumName == nil then
-      meta = Ext._Internal.RawGetMetatable(b)
+      meta = RawStd.GetMetatable(b)
     end
     local name = meta.__bg3leEnumName
     return as_value(name, a), as_value(name, b)
@@ -9413,7 +9415,7 @@ do
   -- The label of an EnumValue, or nil for anything else.
   function Ext._Internal.EnumLabelOf(v)
     if type(v) ~= "userdata" then return nil end
-    local meta = Ext._Internal.RawGetMetatable(v)
+    local meta = RawStd.GetMetatable(v)
     return type(meta) == "table" and meta.__bg3leEnumLabel or nil
   end
 end
@@ -9473,7 +9475,7 @@ do
         v = v | bit
       end
     elseif type(other) == "userdata" then
-      local meta = Ext._Internal.RawGetMetatable(other)
+      local meta = RawStd.GetMetatable(other)
       if type(meta) == "table" and meta.__bg3leBitfieldName == name then
         v = meta.__bg3leBitfieldValue
       end
@@ -9486,10 +9488,10 @@ do
 
   -- Either operand may be the bitfield.
   local function binary(a, b, op, mask)
-    local meta = Ext._Internal.RawGetMetatable(a)
+    local meta = RawStd.GetMetatable(a)
     local other = b
     if type(meta) ~= "table" or meta.__bg3leBitfieldName == nil then
-      meta, other = Ext._Internal.RawGetMetatable(b), a
+      meta, other = RawStd.GetMetatable(b), a
     end
     local name = meta.__bg3leBitfieldName
     return Ext._Internal.BitfieldValue(name,
@@ -9563,7 +9565,7 @@ do
         return name .. "(" .. text .. ")"
       end,
       __eq = function(a, b)
-        local x, y = Ext._Internal.RawGetMetatable(a), Ext._Internal.RawGetMetatable(b)
+        local x, y = RawStd.GetMetatable(a), RawStd.GetMetatable(b)
         return type(x) == "table" and type(y) == "table"
                and x.__bg3leBitfieldName == y.__bg3leBitfieldName
                and x.__bg3leBitfieldValue == y.__bg3leBitfieldValue
@@ -9580,7 +9582,7 @@ do
   -- A BitfieldValue's bitfield and value, or nil for anything else.
   function Ext._Internal.BitfieldOf(v)
     if type(v) ~= "userdata" then return nil end
-    local meta = Ext._Internal.RawGetMetatable(v)
+    local meta = RawStd.GetMetatable(v)
     if type(meta) ~= "table" or meta.__bg3leBitfieldName == nil then return nil end
     return meta.__bg3leBitfieldName, meta.__bg3leBitfieldValue
   end
@@ -9588,7 +9590,7 @@ end
 
 -- A field table's P_RO names (upstream's read-only properties), or nil.
 function Ext._Internal.ReadOnlyNames(fields)
-  local m = Ext._Internal.RawGetMetatable(fields)
+  local m = RawStd.GetMetatable(fields)
   return type(m) == "table" and m.__bg3leReadOnly or nil
 end
 
@@ -9644,7 +9646,7 @@ end
 local function walkable(v)
   if type(v) == "table" then return true end
   if type(v) ~= "userdata" then return false end
-  local meta = Ext._Internal.RawGetMetatable(v)
+  local meta = RawStd.GetMetatable(v)
   return type(meta) == "table" and meta.__pairs ~= nil
 end
 Ext._Internal.Walkable = walkable
@@ -9665,7 +9667,7 @@ end
 -- StringifyInternalTypes and an error without.
 
 local function proxy_meta(v)
-  local meta = Ext._Internal.RawGetMetatable(v)
+  local meta = RawStd.GetMetatable(v)
   if type(meta) == "table" and (meta.__pairs ~= nil or meta.__name ~= nil) then
     return meta
   end
@@ -9949,13 +9951,13 @@ Ext.Table = {
     if t ~= "userdata" then
       error("Expected a table or userdata value; got " .. Ext.Types.GetValueType(tbl), 2)
     end
-    local meta = Ext._Internal.RawGetMetatable(tbl)
+    local meta = RawStd.GetMetatable(tbl)
     local container = type(meta) == "table" and meta.__bg3leContainer or nil
     if container == nil then
       error("Expected an array, map or set value; got " .. Ext.Types.GetValueType(tbl), 2)
     end
     local function identity(v)
-      local m = Ext._Internal.RawGetMetatable(v)
+      local m = RawStd.GetMetatable(v)
       local id = type(m) == "table" and m.__bg3leIdentity or nil
       if type(id) == "function" then id = id() end
       return type(id) == "string" and id or nil
@@ -10857,7 +10859,7 @@ function Ext.Types.GetObjectType(object)
   local t = type(object)
   if t ~= "table" and t ~= "userdata" then return nil end
   -- Only the objects bg3le tagged carry a type: its views, and entities.
-  local meta = Ext._Internal.RawGetMetatable(object)
+  local meta = RawStd.GetMetatable(object)
   if meta ~= nil and meta.__name ~= nil then return meta.__name end
   return nil
 end
@@ -10888,7 +10890,7 @@ local function value_type(object, base)
   if t == "userdata" and Ext._Internal.EntityProxyHandle(object) ~= nil then
     return "Entity"
   elseif t == "table" or t == "userdata" then
-    local meta = Ext._Internal.RawGetMetatable(object)
+    local meta = RawStd.GetMetatable(object)
     -- An enum value: its enum's name, and "Enum" as the base, as upstream's.
     if type(meta) == "table" and meta.__bg3leEnumName ~= nil then
       return base and "Enum" or meta.__bg3leEnumName
@@ -10937,7 +10939,7 @@ local function deep_plain(value, seen)
   -- Upstream serializes a struct's pointer member as nothing
   -- (GenericNullSerializeProperty) and follows a container's pointer element,
   -- writing it out as its declared class (LuaSerialize.h, Serialize(T const*)).
-  local meta = Ext._Internal.RawGetMetatable(value)
+  local meta = RawStd.GetMetatable(value)
   local struct = type(meta) == "table" and meta.__bg3leContainer == nil and meta.__bg3leIdentity ~= nil
   -- A getter or custom member (ServerCharacter.Character is the object itself)
   -- has no Serialize upstream.
@@ -10947,7 +10949,7 @@ local function deep_plain(value, seen)
       -- A pointer: nothing as a struct's member, a plain table as a container's
       -- element. Leaving the object there made Ext.Json.Stringify of a serialized
       -- character template fail on its OnDeathActions (IActionData).
-      local vm = Ext._Internal.RawGetMetatable(v)
+      local vm = RawStd.GetMetatable(v)
       if not (struct and type(vm) == "table" and vm.__bg3lePointer) then
         out[k] = deep_plain(v, seen)
       end
@@ -10973,7 +10975,7 @@ function Ext.Types.Serialize(object)
   if refused then
     error("Don't know how to serialize userdata of type " .. refused, 2)
   end
-  local meta = Ext._Internal.RawGetMetatable(object)
+  local meta = RawStd.GetMetatable(object)
   if type(meta) ~= "table" or meta.__pairs == nil then
     error("Param 1: expected a light C++ object, got " .. Ext.Types.GetValueType(object), 2)
   end
@@ -10986,13 +10988,13 @@ end
 -- A container reached through a pointer (an Array<T>*), marked as a pointed-to
 -- object is: a reference, which upstream neither copies nor writes through.
 function Ext._Internal.MarkPointer(v)
-  local m = Ext._Internal.RawGetMetatable(v)
+  local m = RawStd.GetMetatable(v)
   if type(m) == "table" and m.__bg3leContainer ~= nil then m.__bg3lePointer = true end
   return v
 end
 
 function Ext._Internal.PointerView(v)
-  local m = Ext._Internal.RawGetMetatable(v)
+  local m = RawStd.GetMetatable(v)
   return type(m) == "table" and m.__bg3lePointer ~= nil
 end
 
@@ -11010,7 +11012,7 @@ end
 -- Upstream's Unserialize writes nested objects in place: a struct field by
 -- its fields, an array resized to the list, a map by its keys.
 local function unserialize_into(object, values)
-  local meta = Ext._Internal.RawGetMetatable(object)
+  local meta = RawStd.GetMetatable(object)
   local assign = type(meta) == "table" and meta.__bg3leAssign
   if assign then
     assign(values)
@@ -11071,7 +11073,7 @@ function Ext.Types.Unserialize(object, values)
   if type(values) ~= "table" then
     -- luaL_checktype's wording: a userdata by its __name.
     local got = type(values)
-    local meta = got == "userdata" and Ext._Internal.RawGetMetatable(values) or nil
+    local meta = got == "userdata" and RawStd.GetMetatable(values) or nil
     if type(meta) == "table" and type(meta.__name) == "string" then got = meta.__name end
     error("bad argument #2 to 'Unserialize' (table expected, got " .. got .. ")", 2)
   end
@@ -11121,7 +11123,7 @@ end
 
 function Ext.Types.GetHashSetValueAt(object, index)
   if not Ext._Internal.Walkable(object) then return nil end
-  local meta = Ext._Internal.RawGetMetatable(object)
+  local meta = RawStd.GetMetatable(object)
   if type(meta) == "table" and meta.__bg3leSetAt then
     return meta.__bg3leSetAt(index + 1)
   end
@@ -11201,7 +11203,7 @@ builtin_members["esv::Item"] = {Item = {Get = self_alias("ServerItem.Item")}}
 -- cache and the item switched to it (src/vendor/cache_template.cpp).
 do
   local function item_create_cache_template(self)
-    local meta = Ext._Internal.RawGetMetatable(self)
+    local meta = RawStd.GetMetatable(self)
     local id = type(meta) == "table" and meta.__bg3leIdentity or nil
     if type(id) == "function" then id = id(self) end
     -- A component view's identity is "c:<handle>:<component>:<prefix>".
@@ -11226,7 +11228,7 @@ do
   local function moveable_setter(what, name)
     return function(self, value)
       -- The object's address: "p:<hex>" on a pointed-to object, "o:<decimal>:" on a view.
-      local meta = Ext._Internal.RawGetMetatable(self)
+      local meta = RawStd.GetMetatable(self)
       local id = type(meta) == "table" and meta.__bg3leIdentity or nil
       if type(id) == "function" then id = id(self) end
       local addr = nil
@@ -12198,7 +12200,7 @@ local function profiled_call(handler, event, label)
     end
     return at.short_src .. ":" .. tostring(at.linedefined)
   end
-  Ext._Internal.SetHook(function(ev)
+  RawStd.SetHook(function(ev)
     local now = clock()
     if ev == "call" or ev == "tail call" then
       local at = debug.getinfo(2, "S")
@@ -12228,7 +12230,7 @@ local function profiled_call(handler, event, label)
   end, "cr")
   local started = clock()
   local ok, result = xpcall(handler, debug.traceback, event)
-  Ext._Internal.SetHook()
+  RawStd.SetHook()
   local took = clock() - started
   if took > 100000 then
     local function top(t, title)
@@ -12382,7 +12384,7 @@ function Ext._Internal.FireEvent(name, params)
   local event = engine_events[name]
   if event == nil then return end
   params = params or {}
-  if Ext._Internal.RawGetMetatable(params) == nil then
+  if RawStd.GetMetatable(params) == nil then
     params.Name = params.Name or name
     if params.CanPreventAction == nil then params.CanPreventAction = false end
     if params.ActionPrevented == nil then params.ActionPrevented = false end
@@ -12627,9 +12629,9 @@ function Ext.Utils.LoadString(text, globals)
           .. type(globals) .. ")", 2)
   end
   if globals ~= nil then
-    return Ext._Internal.RawLoad(text, "?", "t", globals)
+    return RawStd.Load(text, "?", "t", globals)
   end
-  return Ext._Internal.RawLoad(text, "?", "t")
+  return RawStd.Load(text, "?", "t")
 end
 
 -- Upstream's Include: a mod's script (by its UUID or name), a builtin://
@@ -12675,9 +12677,9 @@ function Ext.Utils.Include(modGuid, fileName, globals)
   local env = globals or include_globals
   local chunk, err
   if env ~= nil then
-    chunk, err = Ext._Internal.RawLoad(text, name, "t", env)
+    chunk, err = RawStd.Load(text, name, "t", env)
   else
-    chunk, err = Ext._Internal.RawLoad(text, name, "t")
+    chunk, err = RawStd.Load(text, name, "t")
   end
   if chunk == nil then
     Ext.Log.PrintError("Failed to parse script: " .. tostring(err))
@@ -12870,7 +12872,7 @@ if Ext._Internal.IsClientState() then
   end
 
   local function unwrap(value)
-    if Ext._Internal.RawGetMetatable(value) == UiObject then return live(value) end
+    if RawStd.GetMetatable(value) == UiObject then return live(value) end
     return value
   end
 
@@ -12880,7 +12882,7 @@ if Ext._Internal.IsClientState() then
   end
 
   local function out(value)
-    if type(value) == "userdata" and Ext._Internal.RawGetMetatable(value) ~= UiObject then
+    if type(value) == "userdata" and RawStd.GetMetatable(value) ~= UiObject then
       return wrap(value)
     end
     return value
@@ -14140,7 +14142,7 @@ function Ext._Internal.AssignWhole(view, key, value)
   end
   -- A set copied over one holding the same keys changes nothing; bg3le cannot
   -- hash every key type to rebuild one.
-  local cm = Ext._Internal.RawGetMetatable(cur)
+  local cm = RawStd.GetMetatable(cur)
   if type(cm) == "table" and cm.__bg3leSetAt ~= nil
      and Ext._Internal.SameValue(Ext._Internal.DeepPlain(cur), copied) then
     return true, copied
@@ -14170,7 +14172,7 @@ end
 -- An array of the same length, element by element in place, nested arrays
 -- included; false when cur is not one (or holds pointers), for the caller's path.
 function Ext._Internal.CopyInPlace(cur, values)
-  local meta = Ext._Internal.RawGetMetatable(cur)
+  local meta = RawStd.GetMetatable(cur)
   if type(values) ~= "table" or type(meta) ~= "table" or meta.__bg3leContainer ~= "array"
      or meta.__bg3leSetAt ~= nil or #cur ~= #values or Ext._Internal.HoldsPointers(cur) then
     return false
@@ -14192,7 +14194,7 @@ function Ext._Internal.PlainValue(value)
      or Ext._Internal.EnumLabelOf(value) ~= nil or Ext._Internal.BitfieldOf(value) ~= nil then
     return value
   end
-  local meta = Ext._Internal.RawGetMetatable(value)
+  local meta = RawStd.GetMetatable(value)
   if type(meta) ~= "table" or meta.__pairs == nil then return value end
   return Ext._Internal.DeepPlain(value)
 end
@@ -14201,7 +14203,7 @@ end
 -- struct filled. False when the caller's own path should take the table.
 function Ext._Internal.FillInto(cur, values, struct)
   if type(values) ~= "table" or type(cur) ~= "userdata" then return false end
-  local meta = Ext._Internal.RawGetMetatable(cur)
+  local meta = RawStd.GetMetatable(cur)
   if type(meta) ~= "table" or meta.__pairs == nil then return false end
   if meta.__bg3leContainer == "map" then
     -- A map of pointers is left to the setter, which refuses it as upstream's.
@@ -16315,7 +16317,7 @@ function Ext._Internal.PointedObject(target, class)
           return Ext._Internal.PointedObject(at, cls or "stats::Functor")
         end)
         Ext._Internal.AmendObject(loaded, "Remove", function(_, functor)
-          local meta = Ext._Internal.RawGetMetatable(functor)
+          local meta = RawStd.GetMetatable(functor)
           local id = type(meta) == "table" and meta.__bg3leIdentity or nil
           local hex = type(id) == "string" and id:match("^p:(%x+)$") or nil
           if hex == nil then error("bg3le: Functors:Remove expects a functor", 2) end
@@ -16345,7 +16347,7 @@ end
 -- fields of the object they are filed under, and read_template adds the
 -- engine's own name for a template. Those belong in the snapshot only.
 local function amend_object(view, key, value)
-  local meta = Ext._Internal.RawGetMetatable(view)
+  local meta = RawStd.GetMetatable(view)
   local values = meta ~= nil and meta.__bg3leValues or nil
   if values == nil then
     view[key] = value
@@ -16538,7 +16540,7 @@ local mod_configs = {}
 local mods_loaded = false
 
 local function read_file(path)
-  local f = Ext._Internal.OpenFile(path, "rb")
+  local f = RawStd.OpenFile(path, "rb")
   if not f then return nil end
   local text = f:read("a")
   f:close()
@@ -16547,7 +16549,7 @@ end
 
 local function mod_roots()
   local roots = {}
-  local env = Ext._Internal.Getenv("BG3LE_MOD_PATH")
+  local env = RawStd.Getenv("BG3LE_MOD_PATH")
   if env then
     for dir in string.gmatch(env, "[^:]+") do table.insert(roots, dir) end
   end
@@ -16697,27 +16699,69 @@ function Logger:CreateLogModule(moduleUuid)
   return log
 end
 
+-- Reads through to base, except that pinned keys always give their own value
+-- (deleting the copy a mod holds does not uncover the real one) and blocked
+-- keys give nil.
+local function guarded_index(base, pinned, blocked)
+  return function(_, k)
+    local v = pinned[k]
+    if v ~= nil then return v end
+    if blocked ~= nil and blocked[k] then return nil end
+    return base[k]
+  end
+end
+
 -- A mod's own Ext: the real one behind it, its own Log, Utils and Require,
--- and closed to writes once built, as upstream's is.
-local function create_mod_ext(moduleUuid, require_fn)
-  local ext = setmetatable({}, {__index = Ext})
-  ext.Log = Logger:CreateLogModule(moduleUuid)
-  ext.Utils = setmetatable({
-    Print = function(...) ext.Log.Print(...) end,
-    PrintWarning = function(...) ext.Log.PrintWarning(...) end,
-    PrintError = function(...) ext.Log.PrintError(...) end,
-  }, {__index = Ext.Utils})
-  ext.Net = Ext.Net
-  ext.Require = require_fn
-  setmetatable(ext, {
-    __index = Ext,
+-- and closed to writes once built, as upstream's is. Ext._Internal is not
+-- reachable from it, and its loaders default to the mod's own globals
+-- (get_env), not the real ones.
+local function create_mod_ext(moduleUuid, require_fn, get_env)
+  local log = Logger:CreateLogModule(moduleUuid)
+  local own_utils = {
+    Print = function(...) log.Print(...) end,
+    PrintWarning = function(...) log.PrintWarning(...) end,
+    PrintError = function(...) log.PrintError(...) end,
+    LoadString = function(text, globals)
+      return Ext.Utils.LoadString(text, globals or get_env())
+    end,
+    Include = function(modGuid, fileName, globals)
+      return Ext.Utils.Include(modGuid, fileName, globals or get_env())
+    end,
+  }
+  local utils = setmetatable({}, {
+    __index = guarded_index(Ext.Utils, own_utils),
+    __metatable = false,
+  })
+  for k, v in pairs(own_utils) do rawset(utils, k, v) end
+  -- ClientUtils and ServerUtils mirror the real Utils, so they get this one.
+  local own = {Log = log, Utils = utils, ClientUtils = utils, ServerUtils = utils,
+               Net = Ext.Net, Require = require_fn}
+  local ext = setmetatable({}, {
+    __index = guarded_index(Ext, own, {_Internal = true}),
     __newindex = function(_, k)
       Ext.Log.PrintError("Couldn't set Ext." .. tostring(k)
         .. ": Please avoid extending the Ext table - it is dangerous and may "
         .. "break compatibility!")
     end,
+    __metatable = false,
   })
+  for k, v in pairs(own) do rawset(ext, k, v) end
   return ext
+end
+
+-- debug.getinfo for mods: the same, but never the running functions
+-- themselves, which would let a mod call bg3le's internals.
+local function mod_getinfo(a, b, c)
+  local info
+  if type(a) == "thread" then
+    info = debug.getinfo(a, b, c)
+  elseif type(a) == "number" then
+    info = debug.getinfo(a + 1, b)
+  else
+    info = debug.getinfo(a, b)
+  end
+  if info ~= nil then info.func = nil end
+  return info
 end
 
 local function load_mod_from(name, uuid, read, report, boot)
@@ -16814,7 +16858,7 @@ local function load_mod_from(name, uuid, read, report, boot)
     if not text then
       Ext.Log.PrintError("Script file could not be opened: Mods/" .. name .. "/ScriptExtender/Lua/" .. path)
     else
-      local chunk, err = Ext._Internal.RawLoad(text, script_dir .. "/" .. path, "t", env)
+      local chunk, err = RawStd.Load(text, script_dir .. "/" .. path, "t", env)
       if not chunk then
         Ext.Log.PrintError("Failed to parse script: " .. tostring(err))
       else
@@ -16832,7 +16876,7 @@ local function load_mod_from(name, uuid, read, report, boot)
 
   -- Upstream's ModLoader:CreateModEnv.
   env = Mods[table_name]
-  local ext = create_mod_ext(uuid, mod_require)
+  local ext = create_mod_ext(uuid, mod_require, function() return env end)
   -- The global Ext.Require(uuid, path) shares this mod's cache, as upstream's
   -- one FileLoader keys both forms on "<uuid>/<path>".
   if uuid ~= nil then Ext._Internal.ModRequirers[string.lower(uuid)] = mod_require end
@@ -16843,14 +16887,25 @@ local function load_mod_from(name, uuid, read, report, boot)
     Ext = ext, Osi = Osi, Sandboxed = true,
     _P = ext.Log.Print, _PW = ext.Log.PrintWarning, _PE = ext.Log.PrintError,
     Print = ext.Log.Print, print = ext.Log.Print,
+    load = ext.Utils.LoadString, loadstring = ext.Utils.LoadString,
+    debug = {traceback = debug.traceback, getinfo = mod_getinfo},
   }
+  -- Reads fall through to the real globals, but never to the real Ext, _G,
+  -- loaders or debug: those always answer with the mod's own.
+  local pinned = {}
+  for k, v in pairs(fields) do pinned[k] = v end
+  local function globals_meta()
+    pinned._G = env
+    return { __index = guarded_index(_G, pinned) }
+  end
   if env == nil then
-    env = setmetatable({ ModuleUUID = uuid }, { __index = _G })
+    env = { ModuleUUID = uuid }
+    setmetatable(env, globals_meta())
     for k, v in pairs(fields) do rawset(env, k, v) end
     env._G = env
     Mods[table_name] = env
   else
-    if Ext._Internal.RawGetMetatable(env) == nil then setmetatable(env, { __index = _G }) end
+    if RawStd.GetMetatable(env) == nil then setmetatable(env, globals_meta()) end
     for k, v in pairs(fields) do
       if rawget(env, k) == nil then rawset(env, k, v) end
     end
@@ -16876,7 +16931,7 @@ local function load_mod_from(name, uuid, read, report, boot)
   local global_require = Ext.Require
   Ext.Require = mod_require
 
-  local chunk, err = Ext._Internal.RawLoad(source, script_dir .. "/" .. boot,
+  local chunk, err = RawStd.Load(source, script_dir .. "/" .. boot,
                                            "t", env)
   if not chunk then
     ModuleUUID = previous
@@ -17433,7 +17488,7 @@ do
   }
 
   local function address_of(v, what)
-    local meta = Ext._Internal.RawGetMetatable(v)
+    local meta = RawStd.GetMetatable(v)
     local id = type(meta) == "table" and meta.__bg3leIdentity or nil
     if type(id) == "function" then id = id(v) end
     local hex = type(id) == "string" and (id:match("^p:(%x+)$") or id:match("^o:(%d+):")) or nil
@@ -18252,7 +18307,7 @@ local function path_view(at)
 end
 
 local function path_address(path)
-  local meta = Ext._Internal.RawGetMetatable(path)
+  local meta = RawStd.GetMetatable(path)
   local id = type(meta) == "table" and meta.__bg3leIdentity or nil
   if type(id) ~= "string" or id:sub(1, 2) ~= "p:" then
     error("bg3le: expected an AiPath", 3)
@@ -18462,7 +18517,7 @@ if not Ext._Internal.IsClientState() then
   end
 
   function Ext.Level.ExecuteSurfaceAction(action)
-    local meta = Ext._Internal.RawGetMetatable(action)
+    local meta = RawStd.GetMetatable(action)
     local id = type(meta) == "table" and meta.__bg3leIdentity or nil
     if type(id) ~= "string" or id:sub(1, 2) ~= "p:" then
       error("bg3le: Ext.Level.ExecuteSurfaceAction expects a surface action", 2)
@@ -19227,7 +19282,7 @@ local function osi_object(name, impl)
     end,
     __tostring = function() return "OsiFunction(" .. name .. ")" end,
     __eq = function(a, b)
-      return Ext._Internal.RawGetMetatable(a) == meta and Ext._Internal.RawGetMetatable(b) == meta
+      return Ext._Internal.HasMetatable(a, meta) and Ext._Internal.HasMetatable(b, meta)
     end,
   }
   local obj = Ext._Internal.NewObjectProxy(meta)

@@ -54,8 +54,10 @@ structure was found, and what was measured, is in
   joins either. Mods such as Mod Configuration Menu work for every player.
   How it maps onto the Linux build:
   [reference/NETWORK.md](reference/NETWORK.md).
-- **Upstream's Lua environment**: Norbyte's Lua fork, upstream's sandbox,
-  its `Ext.Events` library, `Ext.Json`, `Ext.Math`, and `Ext.Types` over
+- **Upstream's Lua environment**: Norbyte's Lua fork, upstream's sandbox
+  (mods reach neither `Ext._Internal` nor the raw `io`, `os`, `load` and
+  `debug` functions bg3le keeps for itself; the console still does), its
+  `Ext.Events` library, `Ext.Json`, `Ext.Math`, and `Ext.Types` over
   upstream's own type registry, including its IDE helper generator.
 - **Osiris**: the engine's functions, the story's own procedures, databases
   and queries, and `RegisterListener`.
