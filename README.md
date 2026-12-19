@@ -96,7 +96,12 @@ structure was found, and what was measured, is in
   needed, and expose their settings to Lua (and so to MCM). See
   [Native plugins](#native-plugins).
 - A Lua debugger server for the [bg3lua](https://github.com/lenonk/bg3lua)
-  client (the `client/` submodule).
+  client (the `client/` submodule). It listens on `127.0.0.1:9998`
+  (`BG3LE_DEBUG_PORT` changes the port; `BG3LE_DEBUG=0` turns it off) and
+  only answers a client that sends the token bg3le writes to
+  `~/.local/share/bg3le/debug-token-<port>` (mode 0600) at each start, so
+  other users and sandboxed apps that can reach the port cannot run Lua in
+  the game. bg3lua reads and sends it on its own.
 
 ## Known gaps
 

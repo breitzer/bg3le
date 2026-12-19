@@ -1,9 +1,12 @@
 #include "debug_server.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -13,6 +16,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <algorithm>
 #include <deque>
 #include <vector>
@@ -39,10 +43,19 @@ constexpr unsigned kBkConnectResponse = 3;
 constexpr unsigned kBkEvaluateResponse = 5;
 constexpr unsigned kBkDebugOutput = 8;
 
+// bg3le's own DbgConnectRequest field: the token from token_path(). Upstream
+// BG3SE ignores it, so one client speaks to both.
+constexpr unsigned kConnectToken = 100;
+
 constexpr unsigned kProtocolVersion = 4;
 constexpr unsigned kValueTypeString = 4;
 
 std::atomic<bool> g_running{false};
+
+// Only a client that can read token_path() may run Lua: other local users and
+// sandboxed apps can reach the loopback port, but not the user's files.
+std::string g_token;
+std::string g_token_path;
 
 // Several clients at once: CreateConsole opens one automatically, which
 // would otherwise occupy the only slot and lock out an ad-hoc session.
@@ -104,6 +117,70 @@ bool recv_exact(int fd, char* buf, std::size_t n) {
     return true;
 }
 
+std::string token_path(int port) {
+    const char* data = std::getenv("XDG_DATA_HOME");
+    const char* home = std::getenv("HOME");
+    std::string dir;
+    if (data != nullptr && data[0] == '/') {
+        dir = data;
+    } else if (home != nullptr && home[0] == '/') {
+        dir = std::string(home) + "/.local/share";
+    } else {
+        return {};
+    }
+    return dir + "/bg3le/debug-token-" + std::to_string(port);
+}
+
+// A fresh token, written 0600 and renamed into place so no reader ever sees
+// a partial one. False leaves every connection refused.
+bool write_token(int port) {
+    unsigned char raw[32];
+    if (::getrandom(raw, sizeof(raw), 0) != static_cast<ssize_t>(sizeof(raw))) return false;
+    static const char kHex[] = "0123456789abcdef";
+    std::string token;
+    for (unsigned char b : raw) {
+        token += kHex[b >> 4];
+        token += kHex[b & 15];
+    }
+
+    const std::string path = token_path(port);
+    if (path.empty()) return false;
+    for (std::size_t at = path.find('/', 1); at != std::string::npos; at = path.find('/', at + 1)) {
+        ::mkdir(path.substr(0, at).c_str(), 0700);  // each missing parent
+    }
+    const std::string tmp = path + ".tmp";
+    ::unlink(tmp.c_str());
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    const std::string line = token + "\n";
+    const bool wrote = ::write(fd, line.data(), line.size()) == static_cast<ssize_t>(line.size());
+    ::close(fd);
+    if (!wrote || ::rename(tmp.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    g_token = token;
+    g_token_path = path;
+    return true;
+}
+
+bool token_matches(const std::string& given) {
+    if (g_token.empty() || given.size() != g_token.size()) return false;
+    unsigned char diff = 0;
+    for (std::size_t i = 0; i < given.size(); ++i) {
+        diff |= static_cast<unsigned char>(given[i] ^ g_token[i]);
+    }
+    return diff == 0;
+}
+
+std::string make_debug_output(const std::string& line) {
+    std::string body;
+    pb::bytes_field(&body, 1, line);
+    std::string msg;
+    pb::bytes_field(&msg, kBkDebugOutput, body);
+    return msg;
+}
+
 std::string make_connect_response(std::uint64_t reply_seq) {
     std::string body;
     pb::uint_field(&body, 1, kProtocolVersion);
@@ -131,23 +208,7 @@ std::string make_evaluate_response(std::uint64_t reply_seq, const std::string& r
 }
 
 void handle_client(int fd) {
-    {
-        std::lock_guard<std::mutex> lock(g_clients_mutex);
-        g_clients.push_back(fd);
-        logf("debug: client attached (%zu connected)", g_clients.size());
-    }
-
-    // Replay what the client missed, so attaching mid-session is informative.
-    {
-        std::lock_guard<std::mutex> lock(g_status_mutex);
-        for (const std::string& line : g_status) {
-            std::string body;
-            pb::bytes_field(&body, 1, line);
-            std::string msg;
-            pb::bytes_field(&msg, kBkDebugOutput, body);
-            if (!send_packet(fd, msg)) return;
-        }
-    }
+    bool authed = false;
     for (;;) {
         char header[4];
         if (!recv_exact(fd, header, 4)) break;
@@ -178,6 +239,44 @@ void handle_client(int fd) {
             } else if (!r.skip(wire)) {
                 break;
             }
+        }
+
+        // Nothing but a connect with the token is answered until one arrives.
+        if (!authed) {
+            std::string token;
+            pb::Reader cr(connect_body.data(), connect_body.size());
+            while (cr.next(&field, &wire)) {
+                if (field == kConnectToken && wire == 2) {
+                    cr.read_bytes(&token);
+                } else if (!cr.skip(wire)) {
+                    break;
+                }
+            }
+            if (connect_body.empty() || !token_matches(token)) {
+                logf("debug: refused a client without the token");
+                send_packet(fd, make_debug_output(g_token_path.empty()
+                    ? "bg3le: the debugger could not write its token file; see the bg3le log"
+                    : "bg3le: this debugger needs the token in " + g_token_path
+                      + "; use a bg3lua that sends it"));
+                break;
+            }
+            authed = true;
+            if (!send_packet(fd, make_connect_response(seq))) break;
+            {
+                std::lock_guard<std::mutex> lock(g_clients_mutex);
+                g_clients.push_back(fd);
+                logf("debug: client attached (%zu connected)", g_clients.size());
+            }
+            // Replay what the client missed, so attaching mid-session is informative.
+            bool sent = true;
+            {
+                std::lock_guard<std::mutex> lock(g_status_mutex);
+                for (const std::string& line : g_status) {
+                    if (!(sent = send_packet(fd, make_debug_output(line)))) break;
+                }
+            }
+            if (!sent) break;
+            continue;
         }
 
         if (!connect_body.empty()) {
@@ -247,7 +346,7 @@ void handle_client(int fd) {
         if (!send_packet(fd, make_evaluate_response(seq, result, error))) break;
     }
 
-    {
+    if (authed) {
         std::lock_guard<std::mutex> lock(g_clients_mutex);
         g_clients.erase(std::remove(g_clients.begin(), g_clients.end(), fd),
                         g_clients.end());
@@ -278,6 +377,10 @@ void listener() {
         logf("debug: cannot listen on 127.0.0.1:%d", port);
         ::close(srv);
         return;
+    }
+    if (!write_token(port)) {
+        logf("debug: cannot write the token file %s; every client will be refused",
+             token_path(port).c_str());
     }
     statusf("Lua debugger listening on 127.0.0.1:%d; DBG protocol version %u",
             port, kProtocolVersion);
